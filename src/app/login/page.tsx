@@ -2,7 +2,7 @@
 
 import * as React from "react";
 import Link from "next/link";
-import { useRouter, useSearchParams } from "next/navigation";
+import { useSearchParams } from "next/navigation";
 import { Lock, ShieldCheck } from "lucide-react";
 import { createSupabaseBrowserClient } from "@/lib/supabase/client";
 import { BRAND } from "@/config/brand";
@@ -10,54 +10,84 @@ import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
 import { Input } from "@/components/ui/input";
 
+const QUERY_ERROR_MESSAGES: Record<string, string> = {
+  db_setup_required:
+    "Database table permissions or migrations are incomplete. Please run supabase/migrations/0001 through 0005 in your Supabase SQL Editor.",
+};
+
 function LoginFormInner() {
-  const router = useRouter();
   const searchParams = useSearchParams();
-  const redirectPath = searchParams.get("redirect") || "/dashboard";
+  const explicitRedirect = searchParams.get("redirect");
+  const queryErrorCode = searchParams.get("error");
 
   const [email, setEmail] = React.useState("");
   const [password, setPassword] = React.useState("");
   const [mfaStep, setMfaStep] = React.useState(false);
   const [mfaFactorId, setMfaFactorId] = React.useState("");
   const [totpCode, setTotpCode] = React.useState("");
+  const [targetRedirect, setTargetRedirect] = React.useState("/dashboard");
   const [loading, setLoading] = React.useState(false);
-  const [error, setError] = React.useState<string | null>(null);
+  const [error, setError] = React.useState<string | null>(
+    queryErrorCode ? (QUERY_ERROR_MESSAGES[queryErrorCode] ?? null) : null,
+  );
+
+  function resolveSafeTarget(fallback: string): string {
+    if (
+      explicitRedirect &&
+      explicitRedirect.startsWith("/") &&
+      !explicitRedirect.startsWith("//")
+    ) {
+      return explicitRedirect;
+    }
+    return fallback.startsWith("/") ? fallback : "/dashboard";
+  }
 
   async function handleLogin(e: React.FormEvent) {
     e.preventDefault();
     setLoading(true);
     setError(null);
 
-    const res = await fetch("/api/auth/login", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ email, password }),
-    });
-    const json = (await res.json()) as { error?: string };
-
-    if (!res.ok) {
-      setLoading(false);
-      setError(json.error ?? "Sign-in failed.");
-      return;
-    }
-
     try {
-      const supabase = createSupabaseBrowserClient();
-      const { data: factors } = await supabase.auth.mfa.listFactors();
-      const verifiedTotp = factors?.totp?.find((f) => f.status === "verified");
-      if (verifiedTotp) {
-        setMfaFactorId(verifiedTotp.id);
-        setMfaStep(true);
+      const res = await fetch("/api/auth/login", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ email, password }),
+      });
+      const json = (await res.json()) as {
+        error?: string;
+        defaultRedirect?: string;
+      };
+
+      if (!res.ok) {
         setLoading(false);
+        setError(json.error ?? "Sign-in failed.");
         return;
       }
-    } catch {
-      // Proceed if MFA client check is unnecessary
-    }
 
-    setLoading(false);
-    router.push(redirectPath.startsWith("/") ? redirectPath : "/dashboard");
-    router.refresh();
+      const nextPath = resolveSafeTarget(json.defaultRedirect ?? "/dashboard");
+      setTargetRedirect(nextPath);
+
+      try {
+        const supabase = createSupabaseBrowserClient();
+        const { data: factors } = await supabase.auth.mfa.listFactors();
+        const verifiedTotp = factors?.totp?.find(
+          (f) => f.status === "verified",
+        );
+        if (verifiedTotp) {
+          setMfaFactorId(verifiedTotp.id);
+          setMfaStep(true);
+          setLoading(false);
+          return;
+        }
+      } catch {
+        // Proceed with full page navigation if MFA is not enrolled yet
+      }
+
+      window.location.assign(nextPath);
+    } catch {
+      setLoading(false);
+      setError("Network error while signing in. Please try again.");
+    }
   }
 
   async function handleVerifyMfa(e: React.FormEvent) {
@@ -79,8 +109,7 @@ function LoginFormInner() {
       if (verErr) {
         throw new Error(verErr.message);
       }
-      router.push(redirectPath.startsWith("/") ? redirectPath : "/dashboard");
-      router.refresh();
+      window.location.assign(targetRedirect);
     } catch (err) {
       setError(err instanceof Error ? err.message : "Invalid MFA code.");
       setLoading(false);
@@ -183,7 +212,9 @@ function LoginFormInner() {
 
 export default function LoginPage() {
   return (
-    <React.Suspense fallback={<div className="p-8 text-center text-sm">Loading...</div>}>
+    <React.Suspense
+      fallback={<div className="p-8 text-center text-sm">Loading...</div>}
+    >
       <LoginFormInner />
     </React.Suspense>
   );

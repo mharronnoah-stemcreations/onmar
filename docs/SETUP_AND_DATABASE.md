@@ -37,6 +37,7 @@ Run the four SQL migration files in `supabase/migrations/` in exact order using 
 2. `supabase/migrations/0002_functions_and_rls.sql` — `SECURITY DEFINER` helpers with locked `search_path`, signup trigger, privilege escalation guard, `bootstrap_super_admin()`, review eligibility trigger, and explicit RLS policies on every table.
 3. `supabase/migrations/0003_storage_buckets.sql` — Creates `public-assets`, `product-previews`, `paid-product-files` (private), and `quarantine-uploads` (private) with Storage RLS policies.
 4. `supabase/migrations/0004_seed_taxonomies.sql` — Seeds initial educational categories, academic levels, subjects, default `10%` commission (`1000` bps), platform settings, and the `admin_provisioning_state` singleton for `mharronnoah@gmail.com`.
+5. `supabase/migrations/0005_table_grants.sql` — Applies least-privilege PostgreSQL `GRANT` permissions to `anon`, `authenticated`, and `service_role` so RLS-protected queries execute without `42501` permission denied errors.
 
 ## 4. Supabase Auth Security Settings
 

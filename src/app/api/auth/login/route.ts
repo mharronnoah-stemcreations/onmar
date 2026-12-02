@@ -1,8 +1,14 @@
+import { createServerClient } from "@supabase/ssr";
 import { NextResponse, type NextRequest } from "next/server";
-import { createSupabaseServerClient } from "@/lib/supabase/server";
+import { BRAND } from "@/config/brand";
+import { getPublicEnv } from "@/config/env";
 import { createSupabaseAdminClient } from "@/lib/supabase/admin";
 import { checkRateLimit } from "@/lib/security/rate-limit";
-import { hashIpAddress, logAuditEvent, logSecurityEvent } from "@/lib/security/audit";
+import {
+  hashIpAddress,
+  logAuditEvent,
+  logSecurityEvent,
+} from "@/lib/security/audit";
 import { loginSchema } from "@/lib/validators";
 
 export async function POST(request: NextRequest) {
@@ -47,13 +53,41 @@ export async function POST(request: NextRequest) {
     );
   }
 
-  const supabase = await createSupabaseServerClient();
-  if (!supabase) {
+  const pubEnv = getPublicEnv();
+  if (!pubEnv.NEXT_PUBLIC_SUPABASE_URL || !pubEnv.NEXT_PUBLIC_SUPABASE_ANON_KEY) {
     return NextResponse.json(
       { error: "Supabase authentication is not configured." },
       { status: 503 },
     );
   }
+
+  // Capture outgoing Supabase auth cookies explicitly so NextResponse always emits Set-Cookie
+  const pendingCookies: Array<{
+    name: string;
+    value: string;
+    options?: Record<string, unknown>;
+  }> = [];
+
+  const supabase = createServerClient(
+    pubEnv.NEXT_PUBLIC_SUPABASE_URL,
+    pubEnv.NEXT_PUBLIC_SUPABASE_ANON_KEY,
+    {
+      cookies: {
+        getAll() {
+          return request.cookies.getAll();
+        },
+        setAll(cookiesToSet) {
+          for (const cookie of cookiesToSet) {
+            pendingCookies.push({
+              name: cookie.name,
+              value: cookie.value,
+              options: cookie.options as Record<string, unknown> | undefined,
+            });
+          }
+        },
+      },
+    },
+  );
 
   const { data, error } = await supabase.auth.signInWithPassword({
     email: emailLower,
@@ -85,7 +119,7 @@ export async function POST(request: NextRequest) {
       return NextResponse.json(
         {
           error:
-            "Supabase API key configuration mismatch. Verify NEXT_PUBLIC_SUPABASE_URL and NEXT_PUBLIC_SUPABASE_ANON_KEY in your environment variables and redeploy.",
+            "Supabase API key configuration mismatch. Verify NEXT_PUBLIC_SUPABASE_URL and NEXT_PUBLIC_SUPABASE_ANON_KEY and redeploy.",
         },
         { status: 503 },
       );
@@ -108,6 +142,9 @@ export async function POST(request: NextRequest) {
   }
 
   const admin = createSupabaseAdminClient();
+  let accountStatus = "active";
+  let hasSuperAdminRole = false;
+
   if (admin) {
     let { data: profile } = await admin
       .from("profiles")
@@ -115,7 +152,6 @@ export async function POST(request: NextRequest) {
       .eq("id", data.user.id)
       .maybeSingle();
 
-    // Self-heal profile/role records if the user was created in Supabase Auth before SQL migrations ran
     if (!profile) {
       const fullName =
         String(data.user.user_metadata?.full_name ?? "").trim() ||
@@ -148,7 +184,9 @@ export async function POST(request: NextRequest) {
       profile = { account_status: "active" };
     }
 
-    if (profile?.account_status === "suspended") {
+    accountStatus = profile?.account_status ?? "active";
+
+    if (accountStatus === "suspended") {
       await supabase.auth.signOut();
       return NextResponse.json(
         { error: "This account has been suspended by an administrator." },
@@ -156,12 +194,47 @@ export async function POST(request: NextRequest) {
       );
     }
 
+    const { data: superRole } = await admin
+      .from("user_roles")
+      .select("id")
+      .eq("user_id", data.user.id)
+      .eq("role", "super_admin")
+      .eq("is_active", true)
+      .maybeSingle();
+    hasSuperAdminRole = Boolean(superRole);
+
     await admin.from("user_sessions").insert({
       user_id: data.user.id,
       session_label: "Web Login",
       ip_hash: hashIpAddress(ip),
       user_agent: ua.slice(0, 200),
     });
+  } else {
+    // Fallback self-heal when SUPABASE_SERVICE_ROLE_KEY is not configured yet
+    const { data: userProfile } = await supabase
+      .from("profiles")
+      .select("account_status")
+      .eq("id", data.user.id)
+      .maybeSingle();
+
+    if (!userProfile) {
+      const fullName =
+        String(data.user.user_metadata?.full_name ?? "").trim() ||
+        (data.user.email ?? "").split("@")[0] ||
+        "User";
+      await supabase.from("profiles").upsert({
+        id: data.user.id,
+        email: (data.user.email ?? emailLower).toLowerCase(),
+        full_name: fullName,
+        display_name: fullName,
+      });
+    } else if (userProfile.account_status === "suspended") {
+      await supabase.auth.signOut();
+      return NextResponse.json(
+        { error: "This account has been suspended by an administrator." },
+        { status: 403 },
+      );
+    }
   }
 
   await logAuditEvent({
@@ -174,9 +247,26 @@ export async function POST(request: NextRequest) {
     userAgent: ua,
   });
 
-  return NextResponse.json({
+  const isOwnerEmail =
+    (data.user.email ?? emailLower).toLowerCase() ===
+    BRAND.superAdminEmail.toLowerCase();
+
+  const defaultRedirect = isOwnerEmail
+    ? hasSuperAdminRole
+      ? "/admin"
+      : "/admin/setup"
+    : "/dashboard";
+
+  const response = NextResponse.json({
     ok: true,
     userId: data.user.id,
+    defaultRedirect,
     aal: data.session?.access_token ? "session_active" : "mfa_pending",
   });
+
+  for (const cookie of pendingCookies) {
+    response.cookies.set(cookie.name, cookie.value, cookie.options);
+  }
+
+  return response;
 }

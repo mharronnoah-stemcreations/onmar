@@ -34,20 +34,47 @@ export async function getAuthContext(): Promise<AuthContext | null> {
 
   const aal = decodeJwtAal(session?.access_token);
 
-  const [{ data: profile }, { data: roleRows }, { data: sellerProfile }] =
-    await Promise.all([
-      supabase.from("profiles").select("*").eq("id", user.id).maybeSingle(),
-      supabase
-        .from("user_roles")
-        .select("role, is_active")
-        .eq("user_id", user.id)
-        .eq("is_active", true),
-      supabase
-        .from("seller_profiles")
-        .select("*")
-        .eq("user_id", user.id)
-        .maybeSingle(),
-    ]);
+  const [
+    { data: initialProfile, error: profileError },
+    { data: roleRows },
+    { data: sellerProfile },
+  ] = await Promise.all([
+    supabase.from("profiles").select("*").eq("id", user.id).maybeSingle(),
+    supabase
+      .from("user_roles")
+      .select("role, is_active")
+      .eq("user_id", user.id)
+      .eq("is_active", true),
+    supabase
+      .from("seller_profiles")
+      .select("*")
+      .eq("user_id", user.id)
+      .maybeSingle(),
+  ]);
+
+  if (profileError) {
+    // Surface DB permission/migration issues cleanly instead of causing silent redirect loops
+    return null;
+  }
+
+  let profile = initialProfile;
+  if (!profile) {
+    const fullName =
+      String(user.user_metadata?.full_name ?? "").trim() ||
+      (user.email ?? "").split("@")[0] ||
+      "User";
+    const { data: createdProfile } = await supabase
+      .from("profiles")
+      .upsert({
+        id: user.id,
+        email: (user.email ?? "").toLowerCase(),
+        full_name: fullName,
+        display_name: fullName,
+      })
+      .select("*")
+      .maybeSingle();
+    profile = createdProfile;
+  }
 
   if (!profile) return null;
 
@@ -86,8 +113,17 @@ export async function getAuthContext(): Promise<AuthContext | null> {
 }
 
 export async function requireAuth(redirectTo: string = "/login"): Promise<AuthContext> {
+  const supabase = await createSupabaseServerClient();
   const ctx = await getAuthContext();
   if (!ctx) {
+    if (supabase) {
+      const {
+        data: { user },
+      } = await supabase.auth.getUser();
+      if (user) {
+        redirect("/login?error=db_setup_required");
+      }
+    }
     redirect(redirectTo);
   }
   if (ctx.profile.account_status === "suspended") {

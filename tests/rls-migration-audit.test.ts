@@ -54,6 +54,21 @@ describe("Database RLS & Client Secret Isolation Invariants", () => {
     }
   });
 
+  it("ensures 0005_table_grants.sql grants public read only to public tables and keeps private tables off anon", () => {
+    const grantsSql = fs.readFileSync(
+      path.join(ROOT, "supabase/migrations/0005_table_grants.sql"),
+      "utf8",
+    );
+    const anonSection = grantsSql.split("TO anon;")[0] ?? "";
+    expect(anonSection).toContain("public.categories");
+    expect(anonSection).toContain("public.products");
+    expect(anonSection).not.toContain("public.orders");
+    expect(anonSection).not.toContain("public.payments");
+    expect(anonSection).not.toContain("public.financial_ledger");
+    expect(anonSection).not.toContain("public.seller_payout_accounts");
+    expect(anonSection).not.toContain("public.audit_logs");
+  });
+
   it("ensures no client component imports admin client or service role key", () => {
     const srcFiles = collectFiles(path.join(ROOT, "src"), [".ts", ".tsx"]);
     for (const filePath of srcFiles) {

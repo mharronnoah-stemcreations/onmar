@@ -7,6 +7,7 @@ Run these four files in **Supabase Dashboard -> SQL Editor** (`https://msnjjtzho
 2. `supabase/migrations/0002_functions_and_rls.sql`
 3. `supabase/migrations/0003_storage_buckets.sql`
 4. `supabase/migrations/0004_seed_taxonomies.sql`
+5. `supabase/migrations/0005_table_grants.sql`
 
 ## 2. Configure Vercel Project & Environment Variables
 
