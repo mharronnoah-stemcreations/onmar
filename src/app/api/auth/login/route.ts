@@ -61,14 +61,46 @@ export async function POST(request: NextRequest) {
   });
 
   if (error || !data.user) {
+    const errMsg = (error?.message ?? "").toLowerCase();
+    const isUnconfirmed = errMsg.includes("email not confirmed");
+    const isApiKeyIssue =
+      errMsg.includes("invalid api key") || errMsg.includes("api key");
+
     await logSecurityEvent({
       eventType: "login_failed",
-      severity: "low",
+      severity: isApiKeyIssue ? "high" : "low",
       ip,
       userAgent: ua,
       endpoint: "/api/auth/login",
-      details: { reason: "invalid_credentials" },
+      details: {
+        reason: isUnconfirmed
+          ? "email_not_confirmed"
+          : isApiKeyIssue
+            ? "supabase_api_key_error"
+            : "invalid_credentials",
+      },
     });
+
+    if (isApiKeyIssue) {
+      return NextResponse.json(
+        {
+          error:
+            "Supabase API key configuration mismatch. Verify NEXT_PUBLIC_SUPABASE_URL and NEXT_PUBLIC_SUPABASE_ANON_KEY in your environment variables and redeploy.",
+        },
+        { status: 503 },
+      );
+    }
+
+    if (isUnconfirmed) {
+      return NextResponse.json(
+        {
+          error:
+            "Email address not verified yet. Please click the confirmation link in your inbox (or verify the user in Supabase Auth).",
+        },
+        { status: 403 },
+      );
+    }
+
     return NextResponse.json(
       { error: "Invalid email or password." },
       { status: 401 },
@@ -77,11 +109,44 @@ export async function POST(request: NextRequest) {
 
   const admin = createSupabaseAdminClient();
   if (admin) {
-    const { data: profile } = await admin
+    let { data: profile } = await admin
       .from("profiles")
       .select("account_status")
       .eq("id", data.user.id)
       .maybeSingle();
+
+    // Self-heal profile/role records if the user was created in Supabase Auth before SQL migrations ran
+    if (!profile) {
+      const fullName =
+        String(data.user.user_metadata?.full_name ?? "").trim() ||
+        (data.user.email ?? "").split("@")[0] ||
+        "User";
+      await admin.from("profiles").upsert({
+        id: data.user.id,
+        email: (data.user.email ?? emailLower).toLowerCase(),
+        full_name: fullName,
+        display_name: fullName,
+      });
+      await admin
+        .from("user_preferences")
+        .upsert({ user_id: data.user.id }, { onConflict: "user_id" });
+      await admin
+        .from("carts")
+        .upsert({ user_id: data.user.id }, { onConflict: "user_id" });
+      await admin
+        .from("wishlists")
+        .upsert({ user_id: data.user.id }, { onConflict: "user_id" });
+      await admin.from("user_roles").upsert(
+        {
+          user_id: data.user.id,
+          role: "customer",
+          is_active: true,
+          notes: "Backfilled on login",
+        },
+        { onConflict: "user_id,role" },
+      );
+      profile = { account_status: "active" };
+    }
 
     if (profile?.account_status === "suspended") {
       await supabase.auth.signOut();
